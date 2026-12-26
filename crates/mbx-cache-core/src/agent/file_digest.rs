@@ -124,12 +124,9 @@ impl FileIdentity {
     /// is the same timestamp-freshness contract as Cargo and `VerifiedBlob`;
     /// forcing a server round trip per input would serialize large NFS builds.
     /// If the kernel cannot supply every required field, callers hash instead.
+    /// FUSE may renumber an untouched file, so its identity omits the object.
     pub fn for_digest_cache(path: &Path, metadata: &std::fs::Metadata) -> io::Result<Option<Self>> {
-        digest_cache_identity(
-            path,
-            metadata,
-            metadata_identity_is_unreliable(path, metadata)?,
-        )
+        digest_cache_identity(path, metadata, metadata_trust(path, metadata)?)
     }
 
     /// Whether the file at this identity's path still has exactly this
@@ -186,8 +183,16 @@ impl FileSnapshot {
     ) -> io::Result<Option<Self>> {
         let observed_at = SystemTime::now();
         let metadata = std::fs::metadata(path)?;
-        let unreliable = metadata_identity_is_unreliable(path, &metadata)?;
-        capture_file_snapshot(path, digests, unreliable, unreliable, metadata, observed_at)
+        let trust = metadata_trust(path, &metadata)?;
+        let content_identity = trust == MetadataTrust::Nfs;
+        capture_file_snapshot(
+            path,
+            digests,
+            trust,
+            content_identity,
+            metadata,
+            observed_at,
+        )
     }
 
     /// Capture a content-backed snapshot whatever the filesystem, for a file
@@ -207,8 +212,8 @@ impl FileSnapshot {
         // The ledger identity still follows the filesystem: recording under
         // the ordinary identity and looking up under the NFS one would miss
         // every time, and every dependent would re-hash the artifact.
-        let unreliable = metadata_identity_is_unreliable(path, &metadata)?;
-        capture_file_snapshot(path, digests, unreliable, true, metadata, observed_at)
+        let trust = metadata_trust(path, &metadata)?;
+        capture_file_snapshot(path, digests, trust, true, metadata, observed_at)
     }
 
     /// Whether `identity` and `content` still describe this snapshot.
@@ -274,16 +279,33 @@ impl From<FileIdentity> for FileSnapshot {
     }
 }
 
+/// Which parts of a file's metadata its filesystem keeps while nobody writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetadataTrust {
+    /// Length, timestamps and inode all stay as they are.
+    Full,
+    /// Linux NFS may revise the timestamps it cached.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Nfs,
+    /// A FUSE server may number a file anew once the kernel has dropped the
+    /// file's cached inode, as it does under memory pressure. OrbStack does so
+    /// for the Mac's files in a Linux machine. Length and timestamps still
+    /// show a rewrite or a replacement.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Fuse,
+}
+
 #[cfg(target_os = "linux")]
-fn metadata_identity_is_unreliable(path: &Path, metadata: &std::fs::Metadata) -> io::Result<bool> {
+fn metadata_trust(path: &Path, metadata: &std::fs::Metadata) -> io::Result<MetadataTrust> {
     use std::mem::MaybeUninit;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
 
-    static FILESYSTEMS: OnceLock<Mutex<std::collections::BTreeMap<u64, bool>>> = OnceLock::new();
+    static FILESYSTEMS: OnceLock<Mutex<std::collections::BTreeMap<u64, MetadataTrust>>> =
+        OnceLock::new();
     let filesystems = FILESYSTEMS.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
-    if let Some(unreliable) = filesystems.lock().unwrap().get(&metadata.dev()).copied() {
-        return Ok(unreliable);
+    if let Some(trust) = filesystems.lock().unwrap().get(&metadata.dev()).copied() {
+        return Ok(trust);
     }
 
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())
@@ -297,35 +319,34 @@ fn metadata_identity_is_unreliable(path: &Path, metadata: &std::fs::Metadata) ->
     }
     // SAFETY: statfs returned success and initialized `status`.
     let status = unsafe { status.assume_init() };
-    // libc gives NFS_SUPER_MAGIC a different signedness from statfs::f_type on musl.
-    let unreliable = status.f_type == 0x6969;
-    filesystems
-        .lock()
-        .unwrap()
-        .insert(metadata.dev(), unreliable);
-    Ok(unreliable)
+    // NFS_SUPER_MAGIC and FUSE_SUPER_MAGIC, which libc gives a different
+    // signedness from statfs::f_type on musl. virtiofs reports the latter too.
+    let trust = match status.f_type {
+        0x6969 => MetadataTrust::Nfs,
+        0x6573_5546 => MetadataTrust::Fuse,
+        _ => MetadataTrust::Full,
+    };
+    filesystems.lock().unwrap().insert(metadata.dev(), trust);
+    Ok(trust)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn metadata_identity_is_unreliable(
-    _path: &Path,
-    _metadata: &std::fs::Metadata,
-) -> io::Result<bool> {
-    Ok(false)
+fn metadata_trust(_path: &Path, _metadata: &std::fs::Metadata) -> io::Result<MetadataTrust> {
+    Ok(MetadataTrust::Full)
 }
 
-/// `unreliable` selects the ledger identity the filesystem calls for, as
+/// `trust` selects the ledger identity the filesystem calls for, as
 /// [`digest_file_validated`] does when it records one; `content_identity`
 /// asks for bytes to be compared while tolerating timestamp changes.
 fn capture_file_snapshot(
     path: &Path,
     digests: &dyn FileDigestCache,
-    unreliable: bool,
+    trust: MetadataTrust,
     content_identity: bool,
     metadata: std::fs::Metadata,
     observed_at: SystemTime,
 ) -> io::Result<Option<FileSnapshot>> {
-    let cache_identity = digest_cache_identity(path, &metadata, unreliable)?;
+    let cache_identity = digest_cache_identity(path, &metadata, trust)?;
     let Some(identity) = cache_identity
         .clone()
         .or_else(|| FileIdentity::describe(path, &metadata))
@@ -386,19 +407,26 @@ fn capture_file_snapshot(
     Ok(Some(FileSnapshot {
         identity,
         content,
-        require_full_identity: !unreliable && !content_identity,
+        require_full_identity: trust != MetadataTrust::Nfs && !content_identity,
     }))
 }
 
 fn digest_cache_identity(
     path: &Path,
     metadata: &std::fs::Metadata,
-    unreliable: bool,
+    trust: MetadataTrust,
 ) -> io::Result<Option<FileIdentity>> {
-    if unreliable {
-        nfs_file_identity(path)
-    } else {
-        Ok(FileIdentity::describe(path, metadata))
+    match trust {
+        MetadataTrust::Full => Ok(FileIdentity::describe(path, metadata)),
+        MetadataTrust::Nfs => nfs_file_identity(path),
+        MetadataTrust::Fuse => {
+            Ok(
+                FileIdentity::describe(path, metadata).map(|identity| FileIdentity {
+                    object: None,
+                    ..identity
+                }),
+            )
+        }
     }
 }
 
@@ -651,8 +679,8 @@ fn digest_file_validated_once(
     let (resolution, size) = digest_reader(scope, &file)?;
     let after = file.metadata()?;
     let current_metadata = std::fs::metadata(path)?;
-    let unreliable = metadata_identity_is_unreliable(path, &current_metadata)?;
-    let cache_identity = digest_cache_identity(path, &current_metadata, unreliable)?;
+    let trust = metadata_trust(path, &current_metadata)?;
+    let cache_identity = digest_cache_identity(path, &current_metadata, trust)?;
     let identity = cache_identity
         .clone()
         .or_else(|| FileIdentity::describe(path, &current_metadata));
@@ -665,7 +693,7 @@ fn digest_file_validated_once(
             "file was replaced while its contents were being read",
         ));
     }
-    if !handle_and_path_are_stable(path, &before, &after, &identity, unreliable, size)? {
+    if !handle_and_path_are_stable(path, &before, &after, &identity, trust, size)? {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "file changed while its contents were being read",
@@ -786,7 +814,7 @@ fn handle_and_path_are_stable(
     before: &std::fs::Metadata,
     after: &std::fs::Metadata,
     current: &FileIdentity,
-    unreliable: bool,
+    trust: MetadataTrust,
     digest_size: u64,
 ) -> io::Result<bool> {
     if before.len() != after.len() || after.len() != digest_size || current.len != digest_size {
@@ -795,7 +823,7 @@ fn handle_and_path_are_stable(
     if !metadata_names_same_file(before, after) {
         return Ok(false);
     }
-    if unreliable {
+    if trust == MetadataTrust::Nfs {
         #[cfg(target_os = "linux")]
         {
             let before_modified = before.modified()?;
@@ -813,8 +841,8 @@ fn handle_and_path_are_stable(
             return Ok(false);
         }
     }
-    let before = FileIdentity::describe(path, before);
-    let after = FileIdentity::describe(path, after);
+    let before = digest_cache_identity(path, before, trust)?;
+    let after = digest_cache_identity(path, after, trust)?;
     Ok(before.is_some() && before == after && after.as_ref() == Some(current))
 }
 
@@ -919,11 +947,66 @@ mod tests {
         let metadata = std::fs::metadata(&path).unwrap();
         // Settled: a racy identity skips the ledger by design.
         let observed_at = metadata.modified().unwrap() + std::time::Duration::from_secs(3);
-        let snapshot = capture_file_snapshot(&path, &cache, true, true, metadata, observed_at)
-            .unwrap()
-            .unwrap();
+        let snapshot = capture_file_snapshot(
+            &path,
+            &cache,
+            MetadataTrust::Nfs,
+            true,
+            metadata,
+            observed_at,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(snapshot.content, Some(CacheDigest::blake3(b"nfs bytes")));
         assert_eq!(cache.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    /// The renumbering itself needs a FUSE server that forgets its files, so
+    /// this checks that nothing compares the number.
+    #[cfg(unix)]
+    #[test]
+    fn a_fuse_snapshot_ignores_the_inode_but_not_a_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lib.rs");
+        std::fs::write(&path, b"original").unwrap();
+        let identity = |path: &Path| {
+            digest_cache_identity(path, &std::fs::metadata(path).unwrap(), MetadataTrust::Fuse)
+                .unwrap()
+                .unwrap()
+        };
+        let metadata = std::fs::metadata(&path).unwrap();
+        let modified = metadata.modified().unwrap();
+        // Settled, so the snapshot rests on metadata alone.
+        let observed_at = SystemTime::now() + std::time::Duration::from_secs(3);
+        let snapshot = capture_file_snapshot(
+            &path,
+            &NoFileDigestCache,
+            MetadataTrust::Fuse,
+            false,
+            metadata,
+            observed_at,
+        )
+        .unwrap()
+        .unwrap();
+        let digest = CacheDigest::blake3(b"original");
+        assert_eq!(identity(&path).object, None);
+        assert!(snapshot.content.is_none());
+        assert!(snapshot.proves_content_change());
+        assert!(snapshot.matches(Some(&identity(&path)), &digest));
+
+        // Same length and modification time: the change time tells.
+        settle_past_timestamp_race();
+        let replacement = directory.path().join("replacement.rs");
+        std::fs::write(&replacement, b"replaced").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert_eq!(identity(&path).modified, modified);
+        assert!(!snapshot.matches(Some(&identity(&path)), &CacheDigest::blake3(b"replaced")));
     }
 
     #[test]
@@ -984,7 +1067,7 @@ mod tests {
         let by_metadata = capture_file_snapshot(
             &path,
             &NoFileDigestCache,
-            false,
+            MetadataTrust::Full,
             false,
             metadata,
             observed_at,
@@ -1064,9 +1147,16 @@ mod tests {
         };
 
         settle_past_timestamp_race();
-        let snapshot = capture_file_snapshot(&path, &cache, true, true, before, SystemTime::now())
-            .unwrap()
-            .unwrap();
+        let snapshot = capture_file_snapshot(
+            &path,
+            &cache,
+            MetadataTrust::Nfs,
+            true,
+            before,
+            SystemTime::now(),
+        )
+        .unwrap()
+        .unwrap();
         let current = FileIdentity::for_digest_cache(&path, &std::fs::metadata(&path).unwrap())
             .unwrap()
             .unwrap();
@@ -1111,9 +1201,16 @@ mod tests {
         };
 
         settle_past_timestamp_race();
-        let snapshot = capture_file_snapshot(&path, &cache, true, true, before, SystemTime::now())
-            .unwrap()
-            .unwrap();
+        let snapshot = capture_file_snapshot(
+            &path,
+            &cache,
+            MetadataTrust::Nfs,
+            true,
+            before,
+            SystemTime::now(),
+        )
+        .unwrap()
+        .unwrap();
         let current = FileIdentity::for_digest_cache(&path, &std::fs::metadata(&path).unwrap())
             .unwrap()
             .unwrap();
@@ -1186,7 +1283,15 @@ mod tests {
 
         assert!(!metadata_names_same_file(&after, &current_metadata));
         assert!(
-            !handle_and_path_are_stable(&path, &before, &after, &current, false, size).unwrap()
+            !handle_and_path_are_stable(
+                &path,
+                &before,
+                &after,
+                &current,
+                MetadataTrust::Full,
+                size
+            )
+            .unwrap()
         );
     }
 
@@ -1216,7 +1321,7 @@ mod tests {
         let snapshot = capture_file_snapshot(
             &path,
             &NoFileDigestCache,
-            false,
+            MetadataTrust::Full,
             false,
             metadata,
             observed_at,
@@ -1248,7 +1353,7 @@ mod tests {
         let snapshot = capture_file_snapshot(
             &path,
             &NoFileDigestCache,
-            false,
+            MetadataTrust::Full,
             false,
             metadata,
             observed_at,
@@ -1284,7 +1389,7 @@ mod tests {
         let snapshot = capture_file_snapshot(
             &path,
             &NoFileDigestCache,
-            false,
+            MetadataTrust::Full,
             false,
             metadata,
             observed_at,
@@ -1310,7 +1415,7 @@ mod tests {
             let snapshot = capture_file_snapshot(
                 &path,
                 &cache,
-                false,
+                MetadataTrust::Full,
                 content_identity,
                 metadata.clone(),
                 observed_at,
@@ -1331,7 +1436,7 @@ mod tests {
         let snapshot = capture_file_snapshot(
             &path,
             &NoFileDigestCache,
-            false,
+            MetadataTrust::Full,
             false,
             metadata,
             observed_at,
@@ -1354,14 +1459,18 @@ mod tests {
 
     #[test]
     fn a_content_snapshot_ignores_timestamp_churn_but_detects_changed_bytes() {
-        for (unreliable, content_identity) in [(true, false), (true, true), (false, true)] {
+        for (trust, content_identity) in [
+            (MetadataTrust::Nfs, false),
+            (MetadataTrust::Nfs, true),
+            (MetadataTrust::Full, true),
+        ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("input.rs");
             std::fs::write(&path, b"fn main() {}").unwrap();
             let snapshot = capture_file_snapshot(
                 &path,
                 &NoFileDigestCache,
-                unreliable,
+                trust,
                 content_identity,
                 std::fs::metadata(&path).unwrap(),
                 SystemTime::now(),
@@ -1416,7 +1525,7 @@ mod tests {
         std::fs::write(&path, b"fn main() {}").unwrap();
         let metadata = std::fs::metadata(&path).unwrap();
 
-        let identity = digest_cache_identity(&path, &metadata, false)
+        let identity = digest_cache_identity(&path, &metadata, MetadataTrust::Full)
             .unwrap()
             .unwrap();
 
